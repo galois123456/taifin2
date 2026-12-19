@@ -8,7 +8,7 @@ import {
 import * as cascades from '@/world/streaming/cascade-state';
 import { createGlobalGeoTransform } from '@/world/geo-math';
 import { createCascadePumper } from '@/world/streaming/cascade-pump';
-import { RealEarthTileLoader } from '@/world/streaming/tile-streamer';
+import { MISSING_RETRY_MS, RealEarthTileLoader } from '@/world/streaming/tile-streamer';
 import { takeProfile, tileLayout } from '@/world/streaming/tile-layout';
 import type { AtlasBackingBuffers } from '@/world/streaming/atlas-buffers';
 
@@ -154,6 +154,24 @@ describe('Map readiness before the shutter opens', () => {
     expect(fetchTile).toHaveBeenCalledTimes(count * 2);
     expect(pump.stats.detailTilesLoaded).toBe(count * 2 - 1);
     pump.dispose();
+  });
+  it('retries a detail tile after a transient failure instead of skipping it all flight', async () => {
+    clock();
+    vi.stubGlobal('document', { createElement: () => ({ getContext: () => null }) });
+    const fetchTile = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetchTile);
+    const loader = new RealEarthTileLoader();
+    const z = layout.detailColor;
+    expect(await loader.loadColorTile(geo, z, 10, 20, 6500)).toBeNull();
+    expect(fetchTile).toHaveBeenCalledOnce();
+    expect(loader.isColorMissing(z, 10, 20)).toBe(true);
+    expect(await loader.loadColorTile(geo, z, 10, 20, 6500)).toBeNull();
+    expect(fetchTile).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(MISSING_RETRY_MS);
+    expect(loader.isColorMissing(z, 10, 20)).toBe(false);
+    await loader.loadColorTile(geo, z, 10, 20, 6500);
+    expect(fetchTile).toHaveBeenCalledTimes(2);
+    loader.dispose();
   });
   it('waits for a retried layer and reports the exact missing count on timeout', async () => {
     clock();

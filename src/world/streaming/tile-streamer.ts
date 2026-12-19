@@ -20,6 +20,9 @@ import {
 export type ColorTileImage = ImageBitmap | HTMLCanvasElement;
 
 const MISSING_CACHE_LIMIT = 1_024;
+// A timeout, rate limit or offline blip is indistinguishable from a missing tile here.
+// Skip the tile for a while instead of for the rest of the flight.
+export const MISSING_RETRY_MS = 30_000;
 
 class LruMap<K, V> {
   private readonly map = new Map<K, V>();
@@ -80,12 +83,21 @@ function closeColorTileImage(img: ColorTileImage): void {
   }
 }
 
-function addBoundedKey(set: Set<string>, key: string): void {
-  if (set.size >= MISSING_CACHE_LIMIT) {
-    const oldest = set.values().next().value;
-    if (oldest !== undefined) set.delete(oldest);
+function addBoundedKey(missing: Map<string, number>, key: string): void {
+  missing.delete(key);
+  if (missing.size >= MISSING_CACHE_LIMIT) {
+    const oldest = missing.keys().next().value;
+    if (oldest !== undefined) missing.delete(oldest);
   }
-  set.add(key);
+  missing.set(key, performance.now() + MISSING_RETRY_MS);
+}
+
+function isStillMissing(missing: Map<string, number>, key: string): boolean {
+  const retryAt = missing.get(key);
+  if (retryAt === undefined) return false;
+  if (performance.now() < retryAt) return true;
+  missing.delete(key);
+  return false;
 }
 
 export class RealEarthTileLoader {
@@ -100,8 +112,8 @@ export class RealEarthTileLoader {
   );
   private readonly fallbackElevations = new WeakSet<Float32Array>();
   private readonly fallbackColorImages = new WeakSet<ColorTileImage>();
-  private readonly missingDemKeys = new Set<string>();
-  private readonly missingColorKeys = new Set<string>();
+  private readonly missingDemKeys = new Map<string, number>();
+  private readonly missingColorKeys = new Map<string, number>();
   private readonly inFlightDem = new Map<string, Promise<Float32Array | null>>();
   private readonly inFlightColor = new Map<string, Promise<ColorTileImage | null>>();
 
@@ -170,12 +182,12 @@ export class RealEarthTileLoader {
 
   isDemMissing(z: number, x: number, y: number): boolean {
     if (!isValidTileY(y, z)) return true;
-    return this.missingDemKeys.has(`${z}/${wrapTileX(x, z)}/${y}`);
+    return isStillMissing(this.missingDemKeys, `${z}/${wrapTileX(x, z)}/${y}`);
   }
 
   isColorMissing(z: number, x: number, y: number): boolean {
     if (!isValidTileY(y, z)) return true;
-    return this.missingColorKeys.has(`${z}/${wrapTileX(x, z)}/${y}`);
+    return isStillMissing(this.missingColorKeys, `${z}/${wrapTileX(x, z)}/${y}`);
   }
 
   getDemCached(z: number, x: number, y: number): Float32Array | undefined {
@@ -309,7 +321,7 @@ export class RealEarthTileLoader {
     const key = `${z}/${wx}/${y}`;
     const cached = this.demCache.get(key);
     if (cached && !(requireReal && this.isFallbackDem(cached))) return Promise.resolve(cached);
-    if (!requireReal && this.missingDemKeys.has(key) && !allowProceduralFallback)
+    if (!requireReal && !allowProceduralFallback && isStillMissing(this.missingDemKeys, key))
       return Promise.resolve(null);
 
     const existing = this.inFlightDem.get(key);
@@ -408,7 +420,7 @@ export class RealEarthTileLoader {
     const key = `${z}/${wx}/${y}`;
     const cached = this.colorCache.get(key);
     if (cached && !(requireReal && this.isFallbackColor(cached))) return Promise.resolve(cached);
-    if (!requireReal && this.missingColorKeys.has(key) && !allowProceduralFallback)
+    if (!requireReal && !allowProceduralFallback && isStillMissing(this.missingColorKeys, key))
       return Promise.resolve(null);
 
     const existing = this.inFlightColor.get(key);
